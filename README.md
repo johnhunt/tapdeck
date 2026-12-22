@@ -55,9 +55,8 @@ stripboard layout: [`docs/veroboard-layout.png`](docs/veroboard-layout.png).
 |---|---|
 | Solid | Starting up |
 | Fast blink | Connecting to Wi-Fi |
-| Slow glow | Ready for a tag |
-| Steady half brightness | Playing (level: `LED_PLAYING` in `player.env`) |
-| Off | A button is being held |
+| Off | Ready for a tag, or a button is being held |
+| Button 2 lit | Playing |
 
 ## How it works
 

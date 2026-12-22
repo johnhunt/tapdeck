@@ -43,6 +43,8 @@ REMOVE_GRACE = float(os.environ.get("REMOVE_GRACE", "10"))
 REMOVE_MISSES = int(os.environ.get("REMOVE_MISSES", "3"))  # ...and at least this many empty polls
 VOLUME = os.environ.get("CAST_VOLUME", "").strip()  # e.g. 0.3; blank = leave speaker volume alone
 BACK_WINDOW = 3.0  # button 1 within this many seconds of a track's start goes to the previous one
+PAUSE_TIMEOUT = 4.0      # seconds to wait for the speaker to confirm a pause before retrying
+PAUSE_LOAD_WAIT = 60.0   # how long to keep trying to pause a track that hasn't loaded yet
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wav"}
 
 STOP = threading.Event()
@@ -212,6 +214,10 @@ class Speaker:
         self.cast = self.browser = None
 
 
+class StillLoading(Exception):
+    """The speaker hasn't got as far as our track yet, so it can't be paused."""
+
+
 class Player:
     """Tracks what should be playing; all calls come from the main loop thread."""
 
@@ -222,9 +228,10 @@ class Player:
         self.index = 0
         self.url = None
         self.paused_at = 0.0
-        self.state = "idle"  # idle | playing | paused | finished
+        self.state = "idle"  # idle | playing | pausing | paused | finished
         self.load_time = 0.0
         self.started_at = float("-inf")  # when the track was last (re)started from 0:00
+        self.signal = lambda: None  # Wi-Fi strength in dBm, if known
         self.pending_album = None  # last album asked for (so a failed start can be retried)
 
     def url_for(self, track):
@@ -259,8 +266,8 @@ class Player:
         meta = {"metadataType": 3, "title": t["title"], "albumName": t["album"]}
         if t["artist"]:
             meta["artist"] = t["artist"]
-        log.info("playing %d/%d %s%s", index + 1, len(self.tracks), t["path"].name,
-                 f" from {position:.0f}s" if position else "")
+        log.info("playing %d/%d %s%s (signal %s dBm)", index + 1, len(self.tracks), t["path"].name,
+                 f" from {position:.0f}s" if position else "", self.signal())
         mc = cast.media_controller
         mc.play_media(self.url, mimetypes.guess_type(t["path"].name)[0] or "audio/mpeg",
                       title=t["title"], metadata=meta, stream_type="BUFFERED",
@@ -300,18 +307,29 @@ class Player:
         self.load(self.index + 1, 0.0)
 
     def pause(self):
-        if self.state != "playing":
+        """Pause, and confirm it. Raises if the speaker didn't obey, so the caller can retry:
+        on poor Wi-Fi the command can get lost while the music carries on."""
+        if self.state not in ("playing", "pausing"):
             return
-        try:
-            mc = self.speaker.cast.media_controller
-            mc.update_status()
-            time.sleep(0.3)
-            self.paused_at = mc.status.adjusted_current_time or 0.0
-            mc.pause()
-            log.info("paused %s at %.0fs", self.tracks[self.index]["path"].name, self.paused_at)
-        except Exception as exc:
-            log.warning("pause failed (%s); will reload on resume", exc)
+        first_try = self.state == "playing"
+        self.state = "pausing"
+        cast = self.speaker.connect()
+        mc = cast.media_controller
+        mc.update_status()
+        time.sleep(0.3)
+        st = mc.status
+        if st.content_id != self.url:
+            if time.monotonic() - self.load_time < PAUSE_LOAD_WAIT:
+                raise StillLoading("track is still loading")
+            log.info("speaker isn't playing our track any more")
+            self.state = "paused"
+            return
+        if first_try or st.player_state in ("PLAYING", "PAUSED"):
+            self.paused_at = st.adjusted_current_time or self.paused_at
+        if st.player_state not in ("PAUSED", "IDLE"):
+            mc.pause(timeout=PAUSE_TIMEOUT)
         self.state = "paused"
+        log.info("paused %s at %.0fs", self.tracks[self.index]["path"].name, self.paused_at)
 
     def resume(self):
         if self.state == "idle" and self.pending_album is not None:
@@ -319,12 +337,13 @@ class Player:
         if self.state == "finished":
             log.info("album had finished - starting again")
             return self.load(0, 0.0)
-        if self.state != "paused":
+        if self.state not in ("paused", "pausing"):
             return
         try:
             mc = self.speaker.cast.media_controller if self.speaker.connected() else None
-            if mc and mc.status.content_id == self.url and mc.status.player_state == "PAUSED":
-                mc.play()
+            if mc and mc.status.content_id == self.url and mc.status.player_state != "IDLE":
+                if mc.status.player_state == "PAUSED":
+                    mc.play()  # otherwise the pause never took effect and it's still going
                 self.state = "playing"
                 log.info("resumed")
                 return
@@ -367,21 +386,30 @@ class CastWorker(threading.Thread):
         self.player = player
         self.queue = queue.Queue()
         self.tag_present = threading.Event()
+        self.online = lambda: True  # replaced when there's a front panel watching the network
 
     def send(self, *cmd):
         self.queue.put(cmd)
 
     def run(self):
-        retry, retry_at = None, 0.0
+        retry, retry_at, waiting = None, 0.0, False
         while not STOP.is_set():
             try:
                 cmd = self.queue.get(timeout=1)
                 retry = None  # a newer command supersedes any pending retry
             except queue.Empty:
                 cmd = None
-                if retry and time.monotonic() >= retry_at and self.tag_present.is_set():
+                if retry and time.monotonic() >= retry_at and \
+                        self.tag_present.is_set() == (retry[0] != "pause"):
                     cmd, retry = retry, None
+            if cmd and cmd[0] in ("start", "resume") and not self.online():
+                if cmd[0] == "start":
+                    self.player.pending_album, self.player.state = cmd[1], "idle"
+                if not waiting:
+                    log.info("waiting for Wi-Fi before playing")
+                waiting, retry, retry_at, cmd = True, ("resume",), 0.0, None
             if cmd:
+                waiting = False
                 try:
                     if cmd[0] == "start":
                         self.player.start_album(cmd[1])
@@ -394,14 +422,16 @@ class CastWorker(threading.Thread):
                     elif cmd[0] == "next":
                         self.player.next()
                 except Exception as exc:
-                    self.player.speaker.close()
+                    if not isinstance(exc, StillLoading):
+                        self.player.speaker.close()
+                    if cmd[0] == "pause":
+                        log.warning("pause failed: %s - trying again", exc)
+                        retry, retry_at = ("pause",), time.monotonic() + 1
                     if cmd[0] in ("back", "next"):
                         self.player.state = "paused"  # so the retry's resume() reloads the track
                     if cmd[0] != "pause":
                         log.error("playback failed: %s - retrying in 15s while the tag is on", exc)
                         retry, retry_at = ("resume",), time.monotonic() + 15
-                    else:
-                        log.warning("%s failed: %s", cmd[0], exc)
             try:
                 self.player.tick()
             except Exception as exc:
@@ -432,11 +462,14 @@ def main(panel=None):
     worker = CastWorker(player)
     worker.start()
     if panel:
+        # start_album etc. log the signal, so a slow start can be told apart from bad Wi-Fi
+        player.signal = panel.signal
         def on_press(button):
             # Checked at press time, so a press while an album is still loading can't skip later
             if player.state == "playing":
                 worker.send("back" if button == 1 else "next")
-        panel.is_playing = lambda: player.state == "playing"
+        panel.is_playing = lambda: player.state in ("playing", "pausing")
+        worker.online = lambda: panel.online
         panel.on_press = on_press
         panel.ready = True
 

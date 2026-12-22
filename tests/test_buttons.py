@@ -17,6 +17,7 @@ import panel  # noqa: E402
 class FakeMedia:
     def __init__(self):
         self.calls = []
+        self.lose_pauses = 0
         self.status = types.SimpleNamespace(content_id=None, player_state="IDLE",
                                             idle_reason=None, adjusted_current_time=0.0)
 
@@ -27,6 +28,20 @@ class FakeMedia:
 
     def block_until_active(self, timeout=None):
         pass
+
+    def update_status(self):
+        pass
+
+    def play(self):
+        self.calls.append(("play",))
+        self.status.player_state = "PLAYING"
+
+    def pause(self, timeout=None):
+        self.calls.append(("pause",))
+        if self.lose_pauses:
+            self.lose_pauses -= 1
+            raise RuntimeError("Execution of pause timed out")
+        self.status.player_state = "PAUSED"
 
     def seek(self, pos):
         self.calls.append(("seek", pos))  # status deliberately left stale, like the real thing
@@ -49,7 +64,7 @@ class FakeSpeaker:
         pass
 
 
-class Buttons(unittest.TestCase):
+class PlayerCase(unittest.TestCase):
     def setUp(self):
         self.sp = FakeSpeaker()
         self.mc = self.sp.cast.media_controller
@@ -64,6 +79,8 @@ class Buttons(unittest.TestCase):
         self.mc.status.adjusted_current_time = seconds
         self.mc.calls.clear()
 
+
+class Buttons(PlayerCase):
     def test_back_mid_track_restarts(self):
         self.at(1, 30)
         self.p.back()
@@ -119,40 +136,107 @@ class Buttons(unittest.TestCase):
         self.assertEqual(self.mc.calls, [("load", "2.mp3", None)])
 
 
+class Pausing(PlayerCase):
+    """Through the real worker thread, with a speaker that drops commands."""
+
+    def setUp(self):
+        super().setUp()
+        np.STOP.clear()
+        self.w = np.CastWorker(self.p)
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        np.STOP.set()
+        if self.w.is_alive():
+            self.w.join(3)
+
+    def until(self, check, seconds=8):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not check():
+            time.sleep(0.05)
+        self.assertTrue(check())
+
+    def test_lost_pauses_are_retried_until_music_stops(self):
+        self.at(0, 30)
+        self.mc.lose_pauses = 2
+        self.w.start()
+        self.w.send("pause")
+        self.until(lambda: self.p.state == "paused")
+        self.assertEqual(self.mc.status.player_state, "PAUSED")
+        self.assertEqual(self.mc.calls, [("pause",)] * 3)
+
+    def test_tag_back_before_pause_worked_keeps_playing(self):
+        self.at(0, 30)
+        self.mc.lose_pauses = 1
+        with self.assertRaises(RuntimeError):
+            self.p.pause()
+        self.p.resume()
+        self.assertEqual((self.p.state, self.mc.calls), ("playing", [("pause",)]))
+
+    def test_pause_while_loading_waits_for_the_track(self):
+        self.at(0, 0)
+        self.mc.status.content_id = None
+        self.w.start()
+        self.w.send("pause")
+        time.sleep(0.6)
+        self.assertEqual(self.p.state, "pausing")
+        self.mc.status.content_id = self.p.url
+        self.until(lambda: self.mc.status.player_state == "PAUSED")
+
+    def test_someone_elses_music_is_not_paused(self):
+        self.at(0, 30)
+        self.p.load_time -= 100
+        self.mc.status.content_id = "other"
+        self.p.pause()
+        self.assertEqual((self.p.state, self.mc.calls), ("paused", []))
+
+    def test_start_waits_for_wifi(self):
+        online, started = [], []
+        self.p.start_album = started.append
+        self.p.resume = lambda: started.append(self.p.pending_album)
+        self.w.online = lambda: bool(online)
+        self.w.tag_present.set()
+        self.w.start()
+        self.w.send("start", 1)
+        time.sleep(1.5)
+        self.assertEqual(started, [])
+        online.append(1)
+        self.until(lambda: started == [1])
+
+
 class Leds(unittest.TestCase):
     def setUp(self):
         self.panel = panel.Panel()
 
     def test_modes(self):
         p = self.panel
-        self.assertEqual(p.mode(), "blink")
+        both, off, second = (True, True), (False, False), (False, True)
+        self.assertEqual([panel.leds_for(p.mode(), t) for t in (0, 0.13)], [both, off])
         p.online = True
-        self.assertEqual(p.mode(), "starting")
+        self.assertEqual(panel.leds_for(p.mode(), 0), both)
         p.ready = True
-        self.assertEqual(p.mode(), "glow")
+        self.assertEqual(panel.leds_for(p.mode(), 0), off)
         p.is_playing = lambda: True
-        self.assertEqual(p.mode(), "playing")
-        p.online = False
-        self.assertEqual(p.mode(), "blink")
+        self.assertEqual(panel.leds_for(p.mode(), 0), second)
 
     def test_press_turns_leds_off_and_fires_once(self):
-        p, low, duties, presses = self.panel, set(), [], []
+        p, low, led, presses = self.panel, set(), {}, []
         p.online = p.ready = True
         p.is_playing = lambda: True
         p.on_press = presses.append
         lg = panel.lgpio
         with mock.patch.object(p, "_watch_network"), \
                 mock.patch.object(lg, "gpio_read", lambda h, pin: 0 if pin in low else 1), \
-                mock.patch.object(lg, "tx_pwm", lambda h, pin, f, d: duties.append(d)):
+                mock.patch.object(lg, "gpio_write", lambda h, pin, v: led.update({pin: v})):
             p.start()
             time.sleep(0.2)
-            half = duties[-1]
+            self.assertEqual(led, {4: 0, 5: 1})
             low.add(27)
             time.sleep(0.2)
-            self.assertEqual(duties[-1], 0)
+            self.assertEqual(led, {4: 0, 5: 0})
             low.clear()
             time.sleep(0.2)
-            self.assertEqual(duties[-1], half)
+            self.assertEqual(led, {4: 0, 5: 1})
             p.close()
         self.assertEqual(presses, [2])
 
