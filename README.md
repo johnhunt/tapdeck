@@ -9,7 +9,7 @@ on where it left off.
 
 > ⚠️ **This is a proof of concept, not a polished product.** It works on my setup
 > and has been tested with a real speaker. Expect rough edges, hard-coded
-> assumptions (user `pi`, paths under `/home/pi`) and no tests. Issues and ideas
+> assumptions (user `pi`, paths under `/home/pi`) and few tests. Issues and ideas
 > are welcome, but treat it as a starting point.
 
 ## Hardware
@@ -33,6 +33,31 @@ on where it left off.
 | SCL | 5 | GPIO3 / SCL1 |
 
 `i2cdetect -y 1` should show the reader at **0x24**.
+
+### Buttons and LEDs (optional)
+
+Two momentary push buttons with built-in LEDs. Circuit: [`docs/button-wiring.png`](docs/button-wiring.png),
+stripboard layout: [`docs/veroboard-layout.png`](docs/veroboard-layout.png).
+
+| | Button | LED |
+|---|---|---|
+| Button 1 (back) | GPIO17, pin 11 | GPIO4, pin 7 |
+| Button 2 (next) | GPIO27, pin 13 | GPIO5, pin 29 |
+
+> ⚠️ The LED transistors (HC547, NPN) have **no base resistor**, so GPIO4 and GPIO5 must never
+> be driven high. `panel.py` uses them as open-drain outputs with the internal pull-up.
+
+- **Button 1**, while playing: back to the start of the track, or to the previous track if
+  pressed in the first 3 seconds. On track 1 it always restarts the track.
+- **Button 2**, while playing: next track. Does nothing on the last track.
+
+| LEDs | Meaning |
+|---|---|
+| Solid | Starting up |
+| Fast blink | Connecting to Wi-Fi |
+| Slow glow | Ready for a tag |
+| Steady half brightness | Playing (level: `LED_PLAYING` in `player.env`) |
+| Off | A button is being held |
 
 ## How it works
 
@@ -114,6 +139,7 @@ venv/bin/python tools/read_tag.py
 
 # Run at boot
 sudo cp tapdeck.service /etc/systemd/system/
+sudo systemctl daemon-reload
 sudo systemctl enable --now tapdeck
 journalctl -u tapdeck -f
 ```
@@ -146,6 +172,9 @@ you need to re-tune for a different tag or a thicker surface.
 | File | What it does |
 |---|---|
 | `nfc_player.py` | The service: tag presence, album lookup, HTTP file server, Cast control |
+| `tapdeck.py` | Entry point: starts the panel, then the player |
+| `panel.py` | Buttons and LEDs |
+| `tests/` | Button and LED logic tests (no hardware needed) |
 | `nfc_reader.py` | PN532 helpers: tuned polling, NTAG/MIFARE Classic NDEF reading, record decoding |
 | `tools/read_tag.py` | Print what's on a tag |
 | `tools/tune_diag.py` | Measure detection reliability for different reader settings |

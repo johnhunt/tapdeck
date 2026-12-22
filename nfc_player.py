@@ -4,6 +4,7 @@
 Tap a tag -> read its JSON -> {"id": N, ...} -> play album folder N from MUSIC_DIR
 on the Cast speaker, in track order (ID3/tag track number, else filename).
 Lift the tag -> pause. Put the same tag back -> resume. A different tag -> that album.
+Button 1 -> restart the track, or previous track in its first few seconds. Button 2 -> next.
 
 Settings come from environment variables (see player.env).
 """
@@ -41,6 +42,7 @@ PORT = int(os.environ.get("HTTP_PORT", "8765"))
 REMOVE_GRACE = float(os.environ.get("REMOVE_GRACE", "10"))
 REMOVE_MISSES = int(os.environ.get("REMOVE_MISSES", "3"))  # ...and at least this many empty polls
 VOLUME = os.environ.get("CAST_VOLUME", "").strip()  # e.g. 0.3; blank = leave speaker volume alone
+BACK_WINDOW = 3.0  # button 1 within this many seconds of a track's start goes to the previous one
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wav"}
 
 STOP = threading.Event()
@@ -222,6 +224,7 @@ class Player:
         self.paused_at = 0.0
         self.state = "idle"  # idle | playing | paused | finished
         self.load_time = 0.0
+        self.started_at = float("-inf")  # when the track was last (re)started from 0:00
         self.pending_album = None  # last album asked for (so a failed start can be retried)
 
     def url_for(self, track):
@@ -248,9 +251,11 @@ class Player:
         self.load(0, 0.0)
 
     def load(self, index, position):
+        # Record the target first: if the speaker fails, a later resume() picks up from here.
+        self.index, self.paused_at, self.url = index, position, None
         cast = self.speaker.connect()
         t = self.tracks[index]
-        self.index, self.url = index, self.url_for(t)
+        self.url = self.url_for(t)
         meta = {"metadataType": 3, "title": t["title"], "albumName": t["album"]}
         if t["artist"]:
             meta["artist"] = t["artist"]
@@ -262,6 +267,37 @@ class Player:
                       current_time=position or None)
         mc.block_until_active(timeout=15)
         self.state, self.load_time = "playing", time.monotonic()
+        self.started_at = float("-inf") if position else self.load_time
+
+    def position(self):
+        """Seconds into the current track. Capped by the time since it was (re)started,
+        because the speaker's own report lags just after a load or seek."""
+        since_start = time.monotonic() - self.started_at
+        st = self.speaker.cast.media_controller.status if self.speaker.connected() else None
+        if st is None or st.content_id != self.url:
+            return min(since_start, BACK_WINDOW)  # speaker unsure: treat as past the window
+        return min(st.adjusted_current_time or 0.0, since_start)
+
+    def back(self):
+        """Restart the track, or go to the previous one if this one has only just started."""
+        if self.state != "playing":
+            return
+        if self.index > 0 and self.position() < BACK_WINDOW:
+            return self.load(self.index - 1, 0.0)
+        mc = self.speaker.cast.media_controller if self.speaker.connected() else None
+        if mc is None or mc.status.content_id != self.url or mc.status.player_state == "IDLE":
+            return self.load(self.index, 0.0)
+        mc.seek(0)
+        self.started_at = time.monotonic()
+        log.info("restarted %s", self.tracks[self.index]["path"].name)
+
+    def next(self):
+        if self.state != "playing":
+            return
+        if self.index + 1 >= len(self.tracks):
+            log.info("already on the last track")
+            return
+        self.load(self.index + 1, 0.0)
 
     def pause(self):
         if self.state != "playing":
@@ -353,9 +389,15 @@ class CastWorker(threading.Thread):
                         self.player.resume()
                     elif cmd[0] == "pause":
                         self.player.pause()
+                    elif cmd[0] == "back":
+                        self.player.back()
+                    elif cmd[0] == "next":
+                        self.player.next()
                 except Exception as exc:
                     self.player.speaker.close()
-                    if cmd[0] in ("start", "resume"):
+                    if cmd[0] in ("back", "next"):
+                        self.player.state = "paused"  # so the retry's resume() reloads the track
+                    if cmd[0] != "pause":
                         log.error("playback failed: %s - retrying in 15s while the tag is on", exc)
                         retry, retry_at = ("resume",), time.monotonic() + 15
                     else:
@@ -365,9 +407,11 @@ class CastWorker(threading.Thread):
             except Exception as exc:
                 log.warning("track advance failed: %s", exc)
                 self.player.speaker.close()
+                self.player.state = "paused"  # reload that track rather than sit silent
+                retry, retry_at = ("resume",), time.monotonic() + 15
 
 
-def main():
+def main(panel=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     fh = RotatingFileHandler(BASE / "player.log", maxBytes=512000, backupCount=2)
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
@@ -387,6 +431,14 @@ def main():
     player = Player(speaker)
     worker = CastWorker(player)
     worker.start()
+    if panel:
+        def on_press(button):
+            # Checked at press time, so a press while an album is still loading can't skip later
+            if player.state == "playing":
+                worker.send("back" if button == 1 else "next")
+        panel.is_playing = lambda: player.state == "playing"
+        panel.on_press = on_press
+        panel.ready = True
 
     present_uid = None    # tag currently on the reader
     playing_uid = None    # tag whose album is loaded (playing, paused or retrying)
@@ -460,6 +512,8 @@ def main():
         pass
     speaker.close()
     server.shutdown()
+    if panel:
+        panel.close()
 
 
 if __name__ == "__main__":
