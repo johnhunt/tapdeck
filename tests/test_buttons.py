@@ -240,6 +240,36 @@ class Leds(unittest.TestCase):
             p.close()
         self.assertEqual(presses, [2])
 
+    def hold(self, pins, seconds):
+        """Hold buttons with a 0.3s threshold; returns (nmcli calls, presses)."""
+        p, low, runs, presses = self.panel, set(), [], []
+        p.online = p.ready = True
+        p.on_press = presses.append
+        ok = mock.MagicMock(returncode=0)
+        with mock.patch.object(p, "_watch_network"), \
+                mock.patch.object(panel, "HOLD_SECONDS", 0.3), \
+                mock.patch.object(panel, "FALLBACK_WIFI", "garage"), \
+                mock.patch.object(panel.subprocess, "run", lambda a, **k: runs.append(a) or ok), \
+                mock.patch.object(panel.lgpio, "gpio_read", lambda h, pin: 0 if pin in low else 1):
+            p.start()
+            low.update(pins)
+            time.sleep(seconds)
+            low.clear()
+            time.sleep(0.15)
+            p.close()
+        return runs, presses
+
+    def test_long_hold_of_both_switches_wifi_once(self):
+        runs, presses = self.hold({17, 27}, 1.2)
+        self.assertEqual([r[-1] for r in runs], ["garage"])
+        self.assertLessEqual(len(presses), 1)
+
+    def test_short_hold_of_both_does_not_switch(self):
+        self.assertEqual(self.hold({17, 27}, 0.2)[0], [])
+
+    def test_long_hold_of_one_does_not_switch(self):
+        self.assertEqual(self.hold({27}, 1.0), ([], [2]))
+
     def test_led_pins_are_open_drain_only(self):
         lg = mock.MagicMock(SET_OPEN_DRAIN=4, SET_PULL_UP=32)
         with mock.patch.object(panel, "lgpio", lg):

@@ -1,0 +1,7 @@
+// Lets tapdeck (user pi) switch between already-saved Wi-Fi networks.
+// Install: sudo cp docs/50-tapdeck-wifi.rules /etc/polkit-1/rules.d/
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.NetworkManager.network-control" && subject.user == "pi") {
+        return polkit.Result.YES;
+    }
+});
