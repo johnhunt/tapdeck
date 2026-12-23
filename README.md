@@ -51,18 +51,6 @@ stripboard layout: [`docs/veroboard-layout.png`](docs/veroboard-layout.png).
   pressed in the first 3 seconds. On track 1 it always restarts the track.
 - **Button 2**, while playing: next track. Does nothing on the last track.
 
-- **Both buttons held for 5 seconds:** switch to a second Wi-Fi network (optional, see below).
-  The LEDs blink fast as soon as it starts. Restart the Pi to go back to the main one.
-
-To set up the second network, save both in NetworkManager, then:
-
-```bash
-sudo nmcli con modify "main wifi" connection.autoconnect yes connection.autoconnect-retries 0
-sudo nmcli con modify "second wifi" connection.autoconnect no
-sudo cp docs/50-tapdeck-wifi.rules /etc/polkit-1/rules.d/
-echo 'FALLBACK_WIFI=second wifi' >> player.env
-```
-
 | LEDs | Meaning |
 |---|---|
 | Solid | Starting up |

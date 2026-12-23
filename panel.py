@@ -10,7 +10,6 @@ This module only imports light things, so the LEDs can start before the slow imp
 import logging
 import os
 import socket
-import subprocess
 import threading
 import time
 
@@ -22,8 +21,6 @@ TICK = 0.02                # seconds between button checks
 DEBOUNCE_TICKS = 2         # a change must hold for this many checks to count
 BLINK_PERIOD = 0.25        # fast blink while there's no network
 NETWORK_GRACE = 5.0        # ignore network drop-outs shorter than this
-HOLD_SECONDS = 5.0         # hold both buttons this long to switch to the fallback Wi-Fi
-FALLBACK_WIFI = os.environ.get("FALLBACK_WIFI", "").strip()  # NetworkManager connection name
 WIFI_IFACE = os.environ.get("WIFI_IFACE", "wlan0")
 
 log = logging.getLogger("panel")
@@ -76,7 +73,6 @@ class Panel(threading.Thread):
         self.on_press = lambda button: None  # called with 1 or 2, must return quickly
         self.signal = signal_dbm
         self.online = False
-        self.switching = False              # changing to the fallback Wi-Fi
         self._last_online = float("-inf")
         self._halt = threading.Event()
         self._lit = None
@@ -87,7 +83,7 @@ class Panel(threading.Thread):
             lgpio.gpio_claim_input(self._h, pin, lgpio.SET_PULL_UP)
 
     def mode(self):
-        if self.switching or not self.online:
+        if not self.online:
             return "blink"
         if self.is_playing():
             return "playing"
@@ -99,22 +95,6 @@ class Panel(threading.Thread):
         for pin, on in zip(LED_PINS, lit):
             lgpio.gpio_write(self._h, pin, int(on))  # open-drain: 1 = released, not driven
         self._lit = lit
-
-    def _use_fallback_wifi(self):
-        """Join the fallback network. Lasts until it drops or the Pi restarts, because that
-        connection has autoconnect off, so NetworkManager only ever picks the main one."""
-        log.info("both buttons held: switching to Wi-Fi %r", FALLBACK_WIFI)
-        try:
-            r = subprocess.run(["nmcli", "--wait", "45", "connection", "up", "id", FALLBACK_WIFI],
-                               capture_output=True, text=True, timeout=60)
-            if r.returncode == 0:
-                log.info("joined %r (signal %s dBm)", FALLBACK_WIFI, signal_dbm())
-            else:
-                log.warning("couldn't join %r: %s", FALLBACK_WIFI, r.stderr.strip())
-        except Exception as exc:
-            log.warning("couldn't join %r: %s", FALLBACK_WIFI, exc)
-        finally:
-            self.switching = False
 
     def _watch_network(self):
         while not self._halt.is_set():
@@ -131,7 +111,6 @@ class Panel(threading.Thread):
         threading.Thread(target=self._watch_network, daemon=True).start()
         pressed = [False] * len(BUTTON_PINS)
         changed = [0] * len(BUTTON_PINS)
-        both_since = None  # when both buttons went down; inf once that hold has been used
         while not self._halt.is_set():
             try:
                 for i, pin in enumerate(BUTTON_PINS):
@@ -139,20 +118,11 @@ class Panel(threading.Thread):
                     changed[i] = changed[i] + 1 if down != pressed[i] else 0
                     if changed[i] >= DEBOUNCE_TICKS:
                         pressed[i], changed[i] = down, 0
-                        if down and not all(pressed):  # second of a two-button hold: no skip
+                        if down:
                             log.info("button %d pressed", i + 1)
                             self.on_press(i + 1)
-                now = time.monotonic()
-                if not all(pressed):
-                    both_since = None
-                elif both_since is None:
-                    both_since = now
-                elif now - both_since > HOLD_SECONDS and FALLBACK_WIFI and not self.switching:
-                    both_since = float("inf")
-                    self.switching = True  # blinks straight away, so you know to let go
-                    threading.Thread(target=self._use_fallback_wifi, daemon=True).start()
-                self._set_leds((False, False) if any(pressed) and not self.switching
-                               else leds_for(self.mode(), now))
+                self._set_leds((False, False) if any(pressed)
+                               else leds_for(self.mode(), time.monotonic()))
             except Exception:  # a panel fault must never stop the music
                 log.exception("panel error")
                 self._halt.wait(1)
