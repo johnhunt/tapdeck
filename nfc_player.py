@@ -39,13 +39,15 @@ CAST_HOST = os.environ.get("CAST_HOST", "").strip()  # optional known IP, helps 
 PORT = int(os.environ.get("HTTP_PORT", "8765"))
 # Keep-alive: playback only pauses once the tag has gone unseen for this long. Any single
 # detection restarts the clock, so a flaky read can't interrupt the music.
-REMOVE_GRACE = float(os.environ.get("REMOVE_GRACE", "10"))
+REMOVE_GRACE = float(os.environ.get("REMOVE_GRACE", "30"))
 REMOVE_MISSES = int(os.environ.get("REMOVE_MISSES", "3"))  # ...and at least this many empty polls
 VOLUME = os.environ.get("CAST_VOLUME", "").strip()  # e.g. 0.3; blank = leave speaker volume alone
 BACK_WINDOW = 3.0  # button 1 within this many seconds of a track's start goes to the previous one
 PAUSE_TIMEOUT = 4.0      # seconds to wait for the speaker to confirm a pause before retrying
 PAUSE_LOAD_WAIT = 60.0   # how long to keep trying to pause a track that hasn't loaded yet
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wav"}
+
+TAG_CACHE = BASE / "known_tags.json"  # uid -> album id, so one glimpse of a known tag is enough
 
 STOP = threading.Event()
 log = logging.getLogger("player")
@@ -377,6 +379,124 @@ def album_id_from(text):
     return int(value)
 
 
+def load_known():
+    try:
+        return {str(uid): int(album) for uid, album in json.loads(TAG_CACHE.read_text()).items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log.warning("ignoring %s: %s", TAG_CACHE.name, exc)
+        return {}
+
+
+def save_known(known):
+    try:
+        tmp = TAG_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(known, indent=1))
+        tmp.replace(TAG_CACHE)
+    except OSError as exc:
+        log.warning("couldn't save %s: %s", TAG_CACHE.name, exc)
+
+
+class TagWatcher:
+    """Turns reader polls into start / resume / pause commands. Biased towards playing:
+    a known tag starts on a single detection, and only a long absence pauses."""
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.known = load_known()
+        self.present = None      # tag currently on the reader
+        self.playing = None      # tag whose album is loaded (playing, paused or retrying)
+        self.unchecked = None    # known tag not re-read yet, in case it's been rewritten
+        self.last_seen = 0.0
+        self.misses = 0          # consecutive empty polls while a tag is believed present
+        self.partial = (None, {})  # (uid, pages read so far), kept between failed reads
+
+    def read(self, pn532, uid, attempts):
+        """Album id on the tag. Raises ReadError (try again) or ValueError (not one of ours)."""
+        if self.partial[0] != uid:
+            self.partial = (uid, {})
+        msg = nfc.read_tag(pn532, uid, attempts=attempts, pages=self.partial[1])
+        self.partial = (None, {})
+        try:
+            text = nfc.tag_text(msg) if msg else None
+            if text is None:
+                raise ValueError("tag has no text/JSON record")
+            return album_id_from(text)
+        except (TypeError, IndexError) as exc:
+            raise ValueError(str(exc)) from exc
+
+    def start(self, uid, album_id):
+        self.present = self.playing = uid
+        self.worker.tag_present.set()
+        self.worker.send("start", album_id)
+
+    def remember(self, uid, album_id):
+        if self.known.get(uid.hex()) != album_id:
+            self.known[uid.hex()] = album_id
+            save_known(self.known)
+
+    def seen(self, pn532, uid):
+        self.last_seen, self.misses = time.monotonic(), 0
+        if uid == self.present:
+            if uid == self.unchecked:
+                self.recheck(pn532, uid)
+            return
+        if uid == self.playing:
+            log.info("tag %s back on", uid.hex())
+            self.present = uid
+            self.worker.tag_present.set()
+            self.worker.send("resume")
+            return
+        album_id = self.known.get(uid.hex())
+        if album_id is not None:
+            log.info("tag %s -> album id %s (remembered)", uid.hex(), album_id)
+            self.unchecked = uid
+            return self.start(uid, album_id)
+        t_read = time.monotonic()
+        try:
+            album_id = self.read(pn532, uid, attempts=4)
+        except nfc.ReadError as exc:
+            log.warning("tag %s read failed after %.1fs: %s - trying again", uid.hex(),
+                        time.monotonic() - t_read, exc)
+            return  # self.present unchanged, so the next poll carries on
+        except ValueError as exc:
+            log.warning("tag %s not understood: %s", uid.hex(), exc)
+            self.present = uid
+            return
+        log.info("tag %s -> album id %s (read in %.1fs)", uid.hex(), album_id,
+                 time.monotonic() - t_read)
+        self.remember(uid, album_id)
+        self.start(uid, album_id)
+
+    def recheck(self, pn532, uid):
+        """Quietly re-read a remembered tag once it's playing, and switch if it was rewritten."""
+        try:
+            album_id = self.read(pn532, uid, attempts=1)
+        except nfc.ReadError:
+            return  # weak signal: try again on a later poll
+        except ValueError as exc:
+            log.warning("tag %s not understood on re-read: %s", uid.hex(), exc)
+            self.unchecked = None
+            return
+        self.unchecked = None
+        if album_id != self.known.get(uid.hex()):
+            log.info("tag %s has been rewritten -> album id %s", uid.hex(), album_id)
+            self.remember(uid, album_id)
+            self.start(uid, album_id)
+
+    def missed(self):
+        if self.present is None:
+            return
+        self.misses += 1
+        away = time.monotonic() - self.last_seen
+        if self.misses >= REMOVE_MISSES and away > REMOVE_GRACE:
+            log.info("tag removed (%d missed polls over %.1fs)", self.misses, away)
+            self.present = None
+            self.worker.tag_present.clear()
+            self.worker.send("pause")
+
+
 class CastWorker(threading.Thread):
     """Does all the speaker work (discovery, connect, load, pause, track advance) so a
     slow or missing speaker can never stall NFC polling. Commands run in order."""
@@ -473,69 +593,23 @@ def main(panel=None):
         panel.on_press = on_press
         panel.ready = True
 
-    present_uid = None    # tag currently on the reader
-    playing_uid = None    # tag whose album is loaded (playing, paused or retrying)
-    last_seen = 0.0
-    misses = 0            # consecutive empty polls while a tag is believed present
-    known = {}            # uid -> album id, so a known tag never needs re-reading
+    watcher = TagWatcher(worker)
     log.info("ready - tap a tag (pauses after %.0fs without seeing the tag)", REMOVE_GRACE)
 
     while not STOP.is_set():
         try:
             uid = nfc.poll(pn532)
-            now = time.monotonic()
-
             if uid is not None:
-                last_seen, misses = now, 0
-                if uid != present_uid:
-                    if uid == playing_uid:
-                        log.info("tag %s back on", uid.hex())
-                        present_uid = uid
-                        worker.tag_present.set()
-                        worker.send("resume")
-                        continue
-                    if uid in known:
-                        album_id = known[uid]
-                        log.info("tag %s -> album id %s (remembered)", uid.hex(), album_id)
-                    else:
-                        t_read = time.monotonic()
-                        try:
-                            msg = nfc.read_tag(pn532, uid)
-                        except nfc.ReadError as exc:
-                            log.warning("tag read failed after %.1fs: %s",
-                                        time.monotonic() - t_read, exc)
-                            continue  # present_uid unchanged, so the next poll tries again
-                        present_uid = uid
-                        try:
-                            text = nfc.tag_text(msg) if msg else None
-                            if text is None:
-                                raise ValueError("tag has no text/JSON record")
-                            album_id = album_id_from(text)
-                        except (ValueError, TypeError, IndexError) as exc:
-                            log.warning("tag %s not understood: %s", uid.hex(), exc)
-                            continue
-                        known[uid] = album_id
-                        log.info("tag %s -> album id %s (read in %.1fs)",
-                                 uid.hex(), album_id, time.monotonic() - t_read)
-                    present_uid = uid
-                    playing_uid = uid
-                    worker.tag_present.set()
-                    worker.send("start", album_id)
-
-            elif present_uid is not None:
-                misses += 1
-                if misses >= REMOVE_MISSES and now - last_seen > REMOVE_GRACE:
-                    log.info("tag removed (%d missed polls over %.1fs)", misses, now - last_seen)
-                    present_uid = None
-                    worker.tag_present.clear()
-                    worker.send("pause")
+                watcher.seen(pn532, uid)
+            else:
+                watcher.missed()
 
         except (RuntimeError, OSError) as exc:
             # PN532 stopped answering (I2C hiccup): re-initialise rather than die
             log.warning("reader error (%s); re-initialising", exc)
             time.sleep(0.5)
             pn532 = nfc.open_reader(i2c, log=log.info)
-            last_seen = time.monotonic()  # don't count the outage as the tag going away
+            watcher.last_seen = time.monotonic()  # don't count the outage as the tag going away
 
     log.info("stopping")
     try:

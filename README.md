@@ -82,8 +82,8 @@ stripboard layout: [`docs/veroboard-layout.png`](docs/veroboard-layout.png).
    [PyChromecast](https://github.com/home-assistant-libs/pychromecast) tells the
    speaker to play them one track after another. The speaker streams each track
    itself; the Pi doesn't push audio.
-4. **Presence = playback.** The reader checks for the tag about six times a second.
-   If the tag hasn't been seen for **10 seconds**, playback pauses. Any single
+4. **Presence = playback.** The reader checks about six times a second with a tag on
+   it, and four when empty. If the tag hasn't been seen for **30 seconds**, playback pauses. Any single
    detection resets that clock, so a flaky read never interrupts the music.
    - Same tag back: resume from the same point. If the speaker has forgotten the
      paused session, the track is reloaded at the saved position.
@@ -155,14 +155,15 @@ you need to re-tune for a different tag or a thicker surface.
   (about 0.1 s). Most of the time is probably connecting to the speaker and
   launching the Cast media receiver. Keeping the speaker connection open between
   taps should help.
-- **Lifting the tag off takes up to 10 s to pause.** That's deliberate, because
-  reliability matters more than a fast stop. Change it with `REMOVE_GRACE` in
+- **Lifting the tag off takes about 30 s to pause.** That's deliberate, because
+  starting reliably matters more than a fast stop. Change it with `REMOVE_GRACE` in
   `player.env`.
 - Tracks are loaded one at a time, so there's a short gap between them. Using the
   Cast queue would make playback gapless and let the Google Home app's skip
   buttons work.
-- Tag → album mappings are cached in memory. Restart the service after rewriting
-  a tag.
+- Tag → album mappings are remembered in `known_tags.json`, so a known tag starts on a
+  single detection. It's re-read while playing; if it was rewritten, the album switches.
+  Restart the service if you rewrite a tag that has already been used since it started.
 - One speaker, set in config. Choosing the speaker per tag would be easy to add.
 - The Samba share is guest/no-password. Only use it on a network you trust.
 
@@ -173,7 +174,7 @@ you need to re-tune for a different tag or a thicker surface.
 | `nfc_player.py` | The service: tag presence, album lookup, HTTP file server, Cast control |
 | `tapdeck.py` | Entry point: starts the panel, then the player |
 | `panel.py` | Buttons and LEDs |
-| `tests/` | Button and LED logic tests (no hardware needed) |
+| `tests/` | Button, LED and tag-handling tests (no hardware needed) |
 | `nfc_reader.py` | PN532 helpers: tuned polling, NTAG/MIFARE Classic NDEF reading, record decoding |
 | `tools/read_tag.py` | Print what's on a tag |
 | `tools/tune_diag.py` | Measure detection reliability for different reader settings |

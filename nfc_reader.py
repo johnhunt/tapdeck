@@ -84,12 +84,14 @@ def read_classic(pn532, uid):
     raise ReadError("ran out of card before the NDEF message ended")
 
 
-def read_ntag(pn532):
+def read_ntag(pn532, pages=None):
     """Return the NDEF message from an NTAG/Ultralight (user memory from page 4),
-    16 bytes (4 pages) per transaction."""
+    16 bytes (4 pages) per transaction. Pass the same `pages` dict again after a
+    failure to carry on from the last good page instead of starting over."""
+    pages = {} if pages is None else pages
     data = bytearray()
     for page in range(4, 231, 4):
-        blk = read16(pn532, page)
+        blk = pages.get(page) or read16(pn532, page)
         for _ in range(3):  # re-select and retry before giving up
             if blk is not None:
                 break
@@ -97,6 +99,7 @@ def read_ntag(pn532):
             blk = read16(pn532, page)
         if blk is None:
             raise ReadError(f"pages {page}-{page + 3}: read failed")
+        pages[page] = blk
         if VERBOSE:
             print(f"  pages {page:3d}+: {hexs(blk)}  |{printable(blk)}|")
         data += blk
@@ -106,12 +109,14 @@ def read_ntag(pn532):
     raise ReadError("ran out of card before the NDEF message ended")
 
 
-def read_tag(pn532, uid, attempts=4):
-    """Read with retries; each retry re-selects the card. Returns NDEF bytes or None."""
+def read_tag(pn532, uid, attempts=4, pages=None):
+    """Read with retries; each retry re-selects the card. Returns NDEF bytes or None.
+    `pages` keeps an NTAG's good pages between calls (see read_ntag)."""
+    pages = {} if pages is None else pages
     last_err = None
     for attempt in range(1, attempts + 1):
         try:
-            return read_ntag(pn532) if len(uid) == 7 else read_classic(pn532, uid)
+            return read_ntag(pn532, pages) if len(uid) == 7 else read_classic(pn532, uid)
         except ReadError as exc:
             last_err = exc
             if VERBOSE:
